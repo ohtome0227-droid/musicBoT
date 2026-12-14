@@ -42,7 +42,7 @@ LIMITER_THRESHOLD = round(10 ** (TARGET_TP / 20), 4)
 LOUDNESS_ANALYSIS_FILTER = f"loudnorm=I={TARGET_LUFS:g}:TP={TARGET_TP:g}:LRA=11:dual_mono=true:print_format=json"
 JST = timezone(timedelta(hours=9))
 SCHEDULE_URL = "https://www.youtube.com/watch?v=OgYWssWn7uQ"
-CHIME_AUDIO = Path(__file__).with_name("21jihou.wav")
+CHIME_VOICE_DIR = Path(__file__).with_name("sample_voice2")
 SAMPLE_VOICE_DIR = Path(__file__).with_name("sample_voice")
 CHIME_VOLUME = 35
 SAMPLE_VOICE_VOLUME = 40
@@ -305,6 +305,22 @@ class FairQueue:
         count = len(self.queues.pop(user_id, []))
         self.turns = deque(u for u in self.turns if u != user_id)
         return count
+
+    def dedupe_user(self, user_id):
+        own = self.queues.get(user_id)
+        if not own:
+            return 0
+        seen = set()
+        unique = deque()
+        removed = 0
+        for track in own:
+            if track.url in seen:
+                removed += 1
+            else:
+                seen.add(track.url)
+                unique.append(track)
+        self.queues[user_id] = unique
+        return removed
 
     def clear(self):
         count = sum(len(q) for q in self.queues.values())
@@ -579,7 +595,7 @@ class MusicBot(discord.Client):
                     except discord.NotFound:
                         self.dashboard_message = None
                 if self.dashboard_message is None:
-                    self.dashboard_message = await channel.send(embed=embed, **kwargs)
+                    self.dashboard_message = await channel.send(embed=embed)
                     try:
                         QUEUE_STATE.write_text(json.dumps({"channel_id": QUEUE_CHANNEL_ID,
                             "message_id": self.dashboard_message.id}), encoding="utf-8")
@@ -606,7 +622,7 @@ class MusicBot(discord.Client):
             "reset": "全員の待ち曲をリセット（サーバー管理者のみ・再生中の曲は継続）",
             "play": "YouTube・ニコニコ動画のURLから曲を追加", "playlist": "再生リスト・マイリスト・シリーズを追加",
             "playfirst": "URLを自分の待ち曲の先頭へ追加", "shuffle": "自分の待ち曲をシャッフル",
-            "first": "自分の待ち曲の指定番号を先頭へ移動",
+            "first": "自分の待ち曲の指定番号を先頭へ移動", "dedupe": "自分の待ち曲から重複を削除",
             "nyaruratohotepu": "うー！にゃー！", "umauma": "ウマウマ"}
         descriptions.update({"volumeup": "音量を2ポイント上げる（最大100%）",
                              "volumedown": "音量を2ポイント下げる（最小0%）",
@@ -958,6 +974,7 @@ class MusicBot(discord.Client):
                             "スキップ・一時停止・再開・音量調整は、現在の曲を追加した本人かサーバー管理者が操作できます。\n"
                             "時刻指定音源の音量は受付チャンネルの利用者が調整できます。\n\n"
                             "./clear：自分の待ち曲を削除\n"
+                            "./dedupe：自分の待ち曲から同じ曲の重複を削除\n"
                             "./clearuser @ユーザー：指定ユーザーの待ち曲を削除（ID指定も可・パスワード確認あり）\n"
                             "./reset：全員の待ち曲を削除（管理者のみ・パスワード確認あり）\n"
                             "待ち曲の削除中も再生は継続します。./resetでは停止中の曲も削除します。\n"
@@ -984,6 +1001,15 @@ class MusicBot(discord.Client):
                                if self.current else ("停止中です。" if self.stopped else "待機中です。"))
             elif command == "/clear":
                 await reply(f"あなたの待ち曲を{self.queue.clear_user(author.id)}曲削除しました。")
+            elif command == "/dedupe":
+                if not self.queue.queues.get(author.id):
+                    await reply("あなたの待ち曲はありません。")
+                    return
+                removed = self.queue.dedupe_user(author.id)
+                if removed:
+                    await reply(f"あなたの待ち曲から重複している{removed}曲を削除しました。")
+                else:
+                    await reply("あなたの待ち曲に重複はありませんでした。")
             elif command == "/clearuser":
                 argument = text.split(maxsplit=1)
                 target = re.fullmatch(r"(?:<@!?(\d+)>|(\d+))", argument[1]) if len(argument) == 2 else None
@@ -1174,14 +1200,14 @@ class MusicBot(discord.Client):
         current, ipc = self.current, self.ipc_path
         paused = False
         try:
-            if not CHIME_AUDIO.is_file():
-                raise FileNotFoundError(CHIME_AUDIO)
+            audio = self.choose_sample_voice(CHIME_VOICE_DIR)
+            print(f"21時時報: {audio.name}（音量{CHIME_VOLUME}%）")
             if ipc and self.phase == "再生中":
                 await self.send_ipc(["set_property", "pause", True])
                 paused = True
             await self.run_process([
                 self.mpv, "--no-config", "--vid=no", "--ytdl=no", f"--volume={CHIME_VOLUME}",
-                "--input-terminal=no", "--", str(CHIME_AUDIO)
+                "--input-terminal=no", "--", str(audio)
             ])
         finally:
             try:
@@ -1191,11 +1217,13 @@ class MusicBot(discord.Client):
                 self.chime_active = False
                 self.chime_idle.set()
 
-    def choose_sample_voice(self):
-        files = sorted(path for path in SAMPLE_VOICE_DIR.iterdir()
+    def choose_sample_voice(self, directory=SAMPLE_VOICE_DIR):
+        if not directory.is_dir():
+            raise FileNotFoundError(directory)
+        files = sorted(path for path in directory.iterdir()
                        if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS)
         if not files:
-            raise RuntimeError("sample_voice に再生できる音源がありません。")
+            raise RuntimeError(f"{directory.name} に再生できる音源がありません。")
         return random.choice(files)
 
     async def play_sample_voice(self, skip=None, volume=SAMPLE_VOICE_VOLUME):
