@@ -33,7 +33,13 @@ QUEUE_CHANNEL_ID = 1559531557348450395
 QUEUE_STATE = Path(__file__).with_name("queue_message.json")
 PREFETCH_COUNT = 3
 HISTORY_STATE = Path(__file__).with_name("play_history.sqlite3")
-LOUDNESS_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=50:dual_mono=true"
+TARGET_LUFS = -16.0
+TARGET_TP = -1.5
+MAX_GAIN_DB = 12.0
+MIN_GAIN_DB = -24.0
+MAX_LIMITER_REDUCTION_DB = 6.0
+LIMITER_THRESHOLD = round(10 ** (TARGET_TP / 20), 4)
+LOUDNESS_ANALYSIS_FILTER = f"loudnorm=I={TARGET_LUFS:g}:TP={TARGET_TP:g}:LRA=11:dual_mono=true:print_format=json"
 JST = timezone(timedelta(hours=9))
 SCHEDULE_URL = "https://www.youtube.com/watch?v=OgYWssWn7uQ"
 CHIME_AUDIO = Path(__file__).with_name("21jihou.wav")
@@ -224,23 +230,41 @@ class HistoryView(discord.ui.View):
 
 
 def measured_loudness_filter(output):
-    """FFmpegの解析ログから、2回目の処理用の測定値を取り出す。"""
+    """FFmpegの解析ログから、全曲一定の固定ゲイン（＋必要時のみピーク保護）を構築する。"""
+    text = output.decode("utf-8", errors="replace")
+    stats = None
+    for block in reversed(re.findall(r"\{[^{}]*\}", text)):
+        try:
+            parsed = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and "input_i" in parsed and "input_tp" in parsed:
+            stats = parsed
+            break
+    if stats is None:
+        raise RuntimeError("音量解析の結果を読み取れませんでした。")
     try:
-        blocks = re.findall(r"\{[^{}]*\}", output.decode("utf-8", errors="replace"))
-        stats = json.loads(blocks[-1])
-        loudness, peak = float(stats["input_i"]), float(stats["input_tp"])
-        if loudness == -math.inf and peak == -math.inf:
-            return None  # 無音は増幅しない。
-        fields = {"measured_I": "input_i", "measured_TP": "input_tp",
-                  "measured_LRA": "input_lra", "measured_thresh": "input_thresh",
-                  "offset": "target_offset"}
-        values = {option: float(stats[key]) for option, key in fields.items()}
-        if not all(math.isfinite(value) for value in values.values()):
-            raise ValueError("non-finite loudness")
-        return LOUDNESS_FILTER + ":linear=true:" + ":".join(
-            f"{option}={value}" for option, value in values.items())
-    except (IndexError, KeyError, TypeError, ValueError) as e:
+        loudness = float(stats["input_i"])
+        peak = float(stats["input_tp"])
+    except (KeyError, TypeError, ValueError) as e:
         raise RuntimeError("音量解析の結果を読み取れませんでした。") from e
+    if loudness == -math.inf or peak == -math.inf:
+        return None  # 無音は増幅しない。
+    if not (math.isfinite(loudness) and math.isfinite(peak)):
+        raise RuntimeError("音量解析の結果が不正です。")
+    desired_gain = TARGET_LUFS - loudness
+    peak_safe_gain = (TARGET_TP - peak) + MAX_LIMITER_REDUCTION_DB
+    gain_db = max(MIN_GAIN_DB, min(MAX_GAIN_DB, desired_gain, peak_safe_gain))
+    predicted_peak = peak + gain_db
+    if abs(gain_db) < 0.1 and predicted_peak <= TARGET_TP:
+        return None
+    filters = []
+    if abs(gain_db) >= 0.1:
+        filters.append(f"volume={gain_db:.2f}dB")
+    if predicted_peak > TARGET_TP:
+        # 一定ゲインのあと、瞬間的なピーク超過だけクリップ防止する（自動ゲイン変動はオフ）。
+        filters.append(f"alimiter=limit={LIMITER_THRESHOLD}:attack=5:release=50:level=0")
+    return "lavfi=[" + ",".join(filters) + "]"
 
 
 class FairQueue:
@@ -677,23 +701,15 @@ class MusicBot(discord.Client):
             text += "\n停止中です。/resumeで開始できます。"
         await reply(text)
 
-    async def normalize_audio(self, source, skip):
-        """全曲解析→調整済みFLACの作成。失敗時に元音量で再生しない。"""
+    async def analyze_loudness(self, source, skip):
+        """全曲のラウドネスを解析し、mpv用の一定ゲインフィルターを返す。再エンコードは行わない。"""
         if not self.ffmpeg:
             raise RuntimeError("自動音量調整にはFFmpegが必要です。.tools/ffmpeg/bin に配置してください。")
-        args = [self.ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-y", "-i", str(source),
-                "-map", "0:a:0", "-vn", "-sn", "-dn"]
-        analysis = await self.run_process(args + ["-af", LOUDNESS_FILTER + ":print_format=json",
-            "-f", "null", "-"], timeout=600, skip=skip, capture_stderr=True)
-        audio_filter = measured_loudness_filter(analysis)
-        if audio_filter is None:
-            return source
-        output = source.with_name("normalized.flac")
-        await self.run_process(args + ["-af", audio_filter, "-ar", "48000", "-c:a", "flac",
-            str(output)], timeout=600, skip=skip)
-        if not output.is_file() or output.stat().st_size == 0:
-            raise RuntimeError("音量調整済みの音声を作成できませんでした。")
-        return output
+        args = [self.ffmpeg, "-nostdin", "-hide_banner", "-nostats", "-i", str(source),
+                "-map", "0:a:0", "-vn", "-sn", "-dn",
+                "-af", LOUDNESS_ANALYSIS_FILTER, "-f", "null", "-"]
+        analysis = await self.run_process(args, timeout=600, skip=skip, capture_stderr=True)
+        return measured_loudness_filter(analysis)
 
     async def kill(self, process):
         if process.returncode is None:
@@ -767,7 +783,7 @@ class MusicBot(discord.Client):
 
     def ytdlp(self):
         return [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-warnings",
-                "--socket-timeout", "15", "--retries", "2", "--fragment-retries", "2",
+                "--socket-timeout", "15", "--retries", "5", "--fragment-retries", "5",
                 "--js-runtimes", "deno:" + self.deno]
 
     async def add_url(self, author, raw_url, force_playlist, reply=None, first=False):
@@ -1055,8 +1071,7 @@ class MusicBot(discord.Client):
     def discard_download(task):
         def cleanup(done):
             if not done.cancelled() and done.exception() is None:
-                directory, _ = done.result()
-                directory.cleanup()
+                done.result()[0].cleanup()
         task.add_done_callback(cleanup)
         if not task.done():
             task.cancel()
@@ -1075,8 +1090,8 @@ class MusicBot(discord.Client):
             }]
             if len(files) != 1:
                 raise RuntimeError("音声を取得できませんでした。ライブ配信・45分超・サイズ超過の曲は対象外です。")
-            audio = await self.normalize_audio(files[0], None)
-            return directory, audio
+            audio_filter = await self.analyze_loudness(files[0], None)
+            return directory, files[0], audio_filter
         except BaseException:
             directory.cleanup()
             raise
@@ -1198,11 +1213,12 @@ class MusicBot(discord.Client):
         preparation = asyncio.create_task(self.download_track(track))
         playback = []
         try:
-            directory, audio = await preparation
+            directory, audio, audio_filter = await preparation
             print(f"準備完了。5秒後に指定音源{TEST_SCHEDULE_VOLUME}%を開始し、{SAMPLE_VOICE_DELAY}秒遅れてランダム音源{TEST_SAMPLE_VOICE_VOLUME}%を重ねて再生します。", flush=True)
             await asyncio.sleep(5)
             playback.append(asyncio.create_task(self.run_process([
                 self.mpv, "--no-config", "--vid=no", "--ytdl=no", f"--volume={TEST_SCHEDULE_VOLUME}",
+                *(["--af=" + audio_filter] if audio_filter else []),
                 "--input-terminal=no", "--", str(audio)
             ])))
             async def delayed_voice():
@@ -1270,7 +1286,7 @@ class MusicBot(discord.Client):
                 await asyncio.wait({download, skip_wait}, return_when=asyncio.FIRST_COMPLETED)
                 if self.skip_event.is_set():
                     raise Skipped()
-                directory, audio = download.result()
+                directory, audio, audio_filter = download.result()
                 downloaded = True
                 root = Path(directory.name)
                 unique = "discord-music-" + uuid.uuid4().hex
@@ -1303,6 +1319,7 @@ class MusicBot(discord.Client):
                     voice_task = asyncio.create_task(delayed_voice())
                 await self.run_process([
                     self.mpv, "--no-config", "--vid=no", "--ytdl=no", f"--volume={self.volume}",
+                    *(["--af=" + audio_filter] if audio_filter else []),
                     *(["--loop-file=inf"] if scheduled else []),
                     "--input-terminal=no", "--input-ipc-server=" + self.ipc_path, "--", str(audio)
                 ], skip=self.skip_event)
