@@ -1,7 +1,7 @@
 """DiscordからYouTube・ニコニコ動画を予約し、PCのスピーカーで再生するBot。
 必要: discord.py, yt-dlp[default], mpv, Deno
 実行: py -3.13 music_bot_2_GPT6.py
-予約は起動中のみ保持。1投稿1URL、リスト先頭50件、1人の待ち曲100件。
+予約は起動中のみ保持。1投稿1URL、リスト先頭150件、1人の待ち曲150件。
 音声を一時取得して再生し、終了・スキップ時に削除します。
 """
 import asyncio
@@ -35,6 +35,7 @@ CHIME_AUDIO = Path(__file__).with_name("21jihou.wav")
 CHIME_TEST_DATE = "2026-10-16"
 VOLUME_STEPS = {"/volumeup": 2, "/volumedown": -2,
                 "/volumeup5": 5, "/volumedown5": -5}
+NIGHT_OPERATION_MESSAGE = "夜間停止中です。日本時間21:55〜翌8:00はDiscordから操作できません。"
 
 
 def japan_now():
@@ -173,6 +174,51 @@ def track_url(entry, source_url):
 def executable(name):
     beside = Path(__file__).resolve().parent / (name + (".exe" if os.name == "nt" else ""))
     return str(beside) if beside.is_file() else shutil.which(name)
+
+
+class QueuePasswordModal(discord.ui.Modal, title="キュー削除の確認"):
+    password = discord.ui.TextInput(label="部室のパスワードはなんですか？（半角入力）", max_length=100)
+
+    def __init__(self, bot, author_id, command):
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.author_id = author_id
+        self.command = command
+
+    async def on_submit(self, interaction):
+        if self.bot.night_blocked():
+            await interaction.response.send_message(NIGHT_OPERATION_MESSAGE, ephemeral=True)
+            return
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("実行者本人が入力してください。", ephemeral=True)
+            return
+        if self.password.value != "1259c":
+            await interaction.response.send_message("パスワードが違います。削除しませんでした。", ephemeral=True)
+            return
+        await interaction.response.defer(thinking=True, ephemeral=True)
+
+        async def reply(text):
+            await interaction.followup.send(embed=self.bot.embed(text), ephemeral=True)
+
+        await self.bot.handle_command(interaction.user, self.command, reply, queue_authorized=True)
+
+
+class QueueDeleteView(discord.ui.View):
+    def __init__(self, bot, author_id, command):
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.author_id = author_id
+        self.command = command
+
+    @discord.ui.button(label="パスワードを入力", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction, button):
+        if self.bot.night_blocked():
+            await interaction.response.send_message(NIGHT_OPERATION_MESSAGE, ephemeral=True)
+            return
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("コマンドの実行者だけが操作できます。", ephemeral=True)
+            return
+        await interaction.response.send_modal(QueuePasswordModal(self.bot, self.author_id, self.command))
 
 
 class MusicBot(discord.Client):
@@ -372,6 +418,7 @@ class MusicBot(discord.Client):
         descriptions = {"ping": "接続を確認", "help": "使い方を表示", "queue": "キューを表示",
             "now": "現在の曲を表示", "skip": "現在の曲をスキップ", "pause": "一時停止",
             "resume": "再生を再開", "clear": "自分の待ち曲を削除", "stop": "予約を残して停止",
+            "clearuser": "指定ユーザーの待ち曲を削除（パスワード必須）",
             "reset": "全員の待ち曲をリセット（サーバー管理者のみ・再生中の曲は継続）",
             "play": "YouTube・ニコニコ動画のURLから曲を追加", "playlist": "再生リスト・マイリスト・シリーズを追加",
             "playfirst": "URLを自分の待ち曲の先頭へ追加", "shuffle": "自分の待ち曲をシャッフル",
@@ -382,6 +429,10 @@ class MusicBot(discord.Client):
                              "volumeup5": "音量を5ポイント上げる（最大100%）",
                              "volumedown5": "音量を5ポイント下げる（最小0%）"})
         def callback_for(name):
+            if name == "clearuser":
+                async def with_user(interaction: discord.Interaction, user: discord.Member):
+                    await self.slash_command(interaction, name, str(user.id))
+                return with_user
             if name == "first":
                 async def with_number(interaction: discord.Interaction, number: int):
                     await self.slash_command(interaction, name, str(number))
@@ -398,9 +449,16 @@ class MusicBot(discord.Client):
                                                        callback=callback_for(name)))
 
     async def slash_command(self, interaction, name, url=None):
+        if self.night_blocked():
+            await interaction.response.send_message(NIGHT_OPERATION_MESSAGE, ephemeral=True)
+            return
         if interaction.guild is None or interaction.channel_id != self.channel_id:
             await interaction.response.send_message(embed=self.embed(
                 f"音楽受付チャンネル <#{self.channel_id}> で使ってください。"), ephemeral=True)
+            return
+        if name in ("clearuser", "reset"):
+            await interaction.response.send_modal(QueuePasswordModal(
+                self, interaction.user.id, f"/{name}" + (f" {url}" if url else "")))
             return
         ephemeral = name not in ("nyaruratohotepu", "umauma")
         await interaction.response.defer(thinking=True, ephemeral=ephemeral)
@@ -494,9 +552,9 @@ class MusicBot(discord.Client):
             if generation != self.queue_generation:
                 await reply("キューがリセットされたため、この追加を取り消しました。")
                 return
-            await reply("再生リストを確認しています（先頭50件まで）…" if is_playlist else "動画を確認しています…")
+            await reply("再生リストを確認しています（先頭150件まで）…" if is_playlist else "動画を確認しています…")
             args = self.ytdlp() + ["--skip-download", "--dump-single-json"]
-            args += ["--flat-playlist", "--playlist-end", "50", "--ignore-errors"] if is_playlist else ["--no-playlist"]
+            args += ["--flat-playlist", "--playlist-end", "150", "--ignore-errors"] if is_playlist else ["--no-playlist"]
             data = json.loads((await self.run_process(args + ["--", url], timeout=120)).decode("utf-8"))
             if generation != self.queue_generation:
                 await reply("キューがリセットされたため、この追加を取り消しました。")
@@ -505,7 +563,7 @@ class MusicBot(discord.Client):
             if self.night_blocked():
                 await reply("夜間停止に入ったため、曲の追加を取り消しました。")
                 return
-            room = 100 - len(self.queue.queues.get(author.id, []))
+            room = 150 - len(self.queue.queues.get(author.id, []))
             tracks = []
             for entry in entries:
                 if not entry or entry.get("is_live") or entry.get("duration", 0) and entry["duration"] > 2700:
@@ -544,6 +602,7 @@ class MusicBot(discord.Client):
             pass  # IPCが未準備でも、イベント経由でプロセスを停止する。
         finally:
             skip.set()
+            self.wake.set()
 
     async def send_ipc(self, command):
         path = self.ipc_path
@@ -577,11 +636,24 @@ class MusicBot(discord.Client):
             text = text[1:]
         elif text.startswith("!"):
             text = "/" + text[1:]
+        if self.night_blocked():
+            await self.say(NIGHT_OPERATION_MESSAGE)
+            return
+        if text and text.split(maxsplit=1)[0].lower() in ("/clearuser", "/reset"):
+            await message.channel.send("部室のパスワードはなんですか？（半角入力）",
+                                       view=QueueDeleteView(self, message.author.id, text))
+            return
         await self.handle_command(message.author, text, self.say)
 
-    async def handle_command(self, author, text, reply):
+    async def handle_command(self, author, text, reply, *, queue_authorized=False):
+        if self.night_blocked():
+            await reply(NIGHT_OPERATION_MESSAGE)
+            return
         command = text.split(maxsplit=1)[0].lower() if text else ""
         try:
+            if command in ("/clearuser", "/reset") and not queue_authorized:
+                await reply("削除にはパスワード確認が必要です。スラッシュコマンドを実行してください。")
+                return
             if self.chime_active and (command in ("/skip", "/pause", "/resume", "/stop") or command in VOLUME_STEPS):
                 await reply("時報の再生中です。音源が終わってから操作してください。")
                 return
@@ -616,11 +688,13 @@ class MusicBot(discord.Client):
                                "/shuffle: 自分の待ち曲をシャッフル\n/first 番号: 自分の待ち曲を先頭へ\n/playfirst URL: 自分の先頭へ追加\n"
                                "./nyaruratohotepu・./umauma: 顔文字を表示\n"
                                "/skip: 次へ\n/pause: 一時停止\n/resume: 再開\n/clear: 自分の待ち曲を削除\n"
+                               "/clearuser ユーザー: 指定した人の待ち曲を削除（テキストではメンションまたはID）\n"
+                               "/clearuser・/resetは毎回パスワード入力が必要です。再生中の曲は継続します。\n"
                                "/reset: 全員の待ち曲をリセット（管理者のみ・再生中の曲は継続）\n"
                                "/volumeup: 音量を2ポイント上げる\n/volumedown: 音量を2ポイント下げる\n"
                                "/volumeup5: 音量を5ポイント上げる\n/volumedown5: 音量を5ポイント下げる\n"
                                "音量は0～100%（初期値20%）。変更は次の曲にも引き継ぎます。\n"
-                               "/stop: 停止（管理者のみ・予約は残す）\nスキップ/一時停止/再開/音量調整: 曲の本人か管理者。")
+                               "/stop: 現在の曲と予約を保持して停止（管理者のみ・/resumeで続きから再開）\nスキップ/一時停止/再開/音量調整: 曲の本人か管理者。")
             elif command == "/queue":
                 upcoming = self.queue.preview()
                 count = sum(len(q) for q in self.queue.queues.values())
@@ -631,25 +705,44 @@ class MusicBot(discord.Client):
                                if self.current else ("停止中です。" if self.stopped else "待機中です。"))
             elif command == "/clear":
                 await reply(f"あなたの待ち曲を{self.queue.clear_user(author.id)}曲削除しました。")
+            elif command == "/clearuser":
+                argument = text.split(maxsplit=1)
+                target = re.fullmatch(r"(?:<@!?(\d+)>|(\d+))", argument[1]) if len(argument) == 2 else None
+                if target is None or int(target.group(1) or target.group(2)) <= 0:
+                    await reply("/clearuser の後にユーザーのメンションまたはIDを指定してください。")
+                    return
+                user_id = int(target.group(1) or target.group(2))
+                count = self.queue.clear_user(user_id)
+                await reply(f"<@{user_id}> の待ち曲を{count}曲削除しました。再生中の曲は継続します。")
             elif command == "/reset":
                 if not author.guild_permissions.manage_guild:
                     await reply("/resetはサーバー管理権限のある人が使えます。")
                     return
                 self.queue_generation += 1
                 count = self.queue.clear()
-                await reply(f"キューをリセットし、全員の待ち曲を{count}曲削除しました。再生中の曲は継続します。")
+                if self.stopped and self.current:
+                    await self.skip_current()
+                    self.current = None
+                    count += 1
+                await reply(f"キューをリセットし、全員の待ち曲を{count}曲削除しました。" +
+                            ("停止中の曲も削除しました。" if self.stopped else "再生中の曲は継続します。"))
             elif command == "/stop":
                 if not author.guild_permissions.manage_guild:
                     await reply("/stopはサーバー管理権限のある人が使えます。")
                     return
+                if self.current and self.ipc_path and self.phase == "再生中":
+                    await self.send_ipc(["set_property", "pause", True])
+                    self.phase = "一時停止中"
                 self.stopped = True
-                await self.skip_current()
-                await reply("停止しました。待ち曲は残ります。/resumeで次の曲から再開します。")
+                await reply("停止しました。現在の曲と待ち曲は残ります。/resumeで再開します。")
             elif command in ("/skip", "/pause", "/resume") or command in VOLUME_STEPS:
                 if command == "/resume" and self.stopped:
                     if not author.guild_permissions.manage_guild:
                         await reply("停止からの再開はサーバー管理権限のある人が操作してください。")
                         return
+                    if self.current and self.ipc_path and self.phase == "一時停止中":
+                        await self.send_ipc(["set_property", "pause", False])
+                        self.phase = "再生中"
                     self.stopped = False
                     self.wake.set()
                     await reply("再生を再開します。")
@@ -741,35 +834,35 @@ class MusicBot(discord.Client):
     def night_blocked(self, now=None):
         now = now or japan_now()
         minutes = now.hour * 60 + now.minute
-        return minutes < 480 or minutes >= 1435
+        return minutes < 480 or minutes >= 1315
 
     async def schedule_tick(self, now):
         await self.chime_tick(now)
-        # A late start after 23:55 stays silent; never replay a missed announcement.
+        # A late start after 21:55 stays silent; never replay a missed announcement.
         minutes = now.hour * 60 + now.minute
         if self.schedule_date != now.date() and not self.schedule_active and not self.schedule_pending:
             self.schedule_started = False
-        if 480 <= minutes < 1430 and self.night_finished:
+        if 480 <= minutes < 1310 and self.night_finished:
             self.night_finished = False
             self.stopped = False
             self.wake.set()
-        if 1430 <= minutes < 1435 and self.schedule_date != now.date():
+        if 1310 <= minutes < 1315 and self.schedule_date != now.date():
             self.schedule_date = now.date()
             self.schedule_started = False
-            self.schedule_track = Track(0, "毎日の時刻指定", "23:55の指定音源", SCHEDULE_URL)
+            self.schedule_track = Track(0, "毎日の時刻指定", "21:55の指定音源", SCHEDULE_URL)
             self.refresh_prefetch()
-        if minutes == 1435 and not self.schedule_started:
+        if minutes == 1315 and not self.schedule_started:
             self.schedule_started = True
             self.schedule_date = now.date()
             if self.schedule_track is None:
-                self.schedule_track = Track(0, "毎日の時刻指定", "23:55の指定音源", SCHEDULE_URL)
+                self.schedule_track = Track(0, "毎日の時刻指定", "21:55の指定音源", SCHEDULE_URL)
                 self.refresh_prefetch()
             self.schedule_pending = True
             self.stopped = True
-            self.volume = 40
+            self.volume = 27
             await self.skip_current()
             self.wake.set()
-        elif minutes > 1435 and self.schedule_track and not self.schedule_started:
+        elif minutes > 1315 and self.schedule_track and not self.schedule_started:
             task = self.downloads.pop(id(self.schedule_track), None)
             self.schedule_track = None
             if task:
@@ -837,7 +930,7 @@ class MusicBot(discord.Client):
                 track = self.schedule_track
                 self.schedule_pending = False
                 self.schedule_active = True
-                self.volume = 40
+                self.volume = 27
             else:
                 track = None if self.stopped or self.night_blocked() else self.queue.next()
             if track is None:
@@ -867,6 +960,12 @@ class MusicBot(discord.Client):
                 await self.update_dashboard()
                 await self.say(f"再生開始: {track.title[:150]}\n投稿者: {track.user_name}")
                 await self.chime_idle.wait()
+                # 準備中の/stopでも現在の曲を保持し、再開まで再生しない。
+                while self.stopped and not scheduled and not self.skip_event.is_set():
+                    self.wake.clear()
+                    await self.wake.wait()
+                if self.skip_event.is_set():
+                    raise Skipped()
                 self.phase = "再生中"
                 await self.run_process([
                     self.mpv, "--no-config", "--vid=no", "--ytdl=no", f"--volume={self.volume}",

@@ -56,27 +56,38 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.chime_tick(self.at(21, 0))
         self.bot.send_ipc.assert_not_awaited()
 
+    async def test_daily_chime_only_at_2100_and_repeats_next_day(self):
+        self.bot.run_process = AsyncMock()
+        for hour, minute in ((20, 59), (21, 1), (22, 0)):
+            await self.bot.chime_tick(self.at(hour, minute, 20))
+        self.bot.run_process.assert_not_awaited()
+        await self.bot.chime_tick(self.at(21, 0, 20))
+        await self.bot.chime_tick(self.at(21, 0, 20))
+        self.bot.run_process.assert_awaited_once()
+        await self.bot.chime_tick(self.at(21, 0, 21))
+        self.assertEqual(self.bot.run_process.await_count, 2)
+
     async def test_prepare_interrupt_once_and_repeat_next_day(self):
         async def pending(track):
             await asyncio.Event().wait()
         self.bot.download_track = AsyncMock(side_effect=pending)
         self.bot.skip_current = AsyncMock()
-        await self.bot.schedule_tick(self.at(23, 50))
+        await self.bot.schedule_tick(self.at(21, 50))
         await asyncio.sleep(0)
         track = self.bot.schedule_track
         download = self.bot.downloads[id(track)]
         self.bot.refresh_prefetch()
         self.assertIs(self.bot.downloads[id(track)], download)
-        await self.bot.schedule_tick(self.at(23, 55))
-        await self.bot.schedule_tick(self.at(23, 55))
+        await self.bot.schedule_tick(self.at(21, 55))
+        await self.bot.schedule_tick(self.at(21, 55))
         self.bot.skip_current.assert_awaited_once()
         self.assertTrue(self.bot.schedule_pending)
-        self.assertEqual(self.bot.volume, 40)
+        self.assertEqual(self.bot.volume, 27)
         self.bot.schedule_pending = False
         self.bot.finish_scheduled_playback()
         await self.bot.schedule_tick(self.at(8, 0, 17))
         self.assertFalse(self.bot.stopped)
-        await self.bot.schedule_tick(self.at(23, 55, 17))
+        await self.bot.schedule_tick(self.at(21, 55, 17))
         self.assertTrue(self.bot.schedule_pending)
 
     async def test_finish_clears_queue_and_night_resume_is_denied(self):
@@ -105,9 +116,9 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
     async def test_quiet_hours_and_late_start(self):
         self.assertTrue(self.bot.night_blocked(self.at(7, 59)))
         self.assertFalse(self.bot.night_blocked(self.at(8, 0)))
-        self.assertFalse(self.bot.night_blocked(self.at(23, 54)))
-        self.assertTrue(self.bot.night_blocked(self.at(23, 55)))
-        await self.bot.schedule_tick(self.at(23, 56))
+        self.assertFalse(self.bot.night_blocked(self.at(21, 54)))
+        self.assertTrue(self.bot.night_blocked(self.at(21, 55)))
+        await self.bot.schedule_tick(self.at(21, 56))
         self.assertFalse(self.bot.schedule_pending)
         self.assertTrue(self.bot.stopped)
 
@@ -118,10 +129,10 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.bot.download_track = AsyncMock(return_value=(directory, audio))
         self.bot.wait_until_ready = AsyncMock()
         self.bot.run_process = AsyncMock()
-        await self.bot.schedule_tick(self.at(23, 50))
+        await self.bot.schedule_tick(self.at(21, 50))
         await asyncio.sleep(0)
-        await self.bot.schedule_tick(self.at(23, 55))
-        with patch("music_bot_2_GPT6.japan_now", return_value=self.at(23, 55)):
+        await self.bot.schedule_tick(self.at(21, 55))
+        with patch("music_bot_2_GPT6.japan_now", return_value=self.at(21, 55)):
             self.bot.worker = asyncio.create_task(self.bot.playback_loop())
             for _ in range(100):
                 if self.bot.night_finished:
@@ -133,7 +144,7 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
             self.bot.download_track.assert_awaited_once()
             self.bot.run_process.assert_awaited_once()
             args = self.bot.run_process.call_args.args[0]
-            self.assertIn("--volume=40", args)
+            self.assertIn("--volume=27", args)
             self.assertEqual(args[-1], str(audio))
             await self.bot.close()
             await asyncio.sleep(0)
